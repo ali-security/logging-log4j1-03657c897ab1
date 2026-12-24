@@ -1,0 +1,125 @@
+# Build and test log4j 1.2.17 the way the project builds it: `mvn verify`, whose
+# test phase runs the Ant regression suite in tests/build.xml (target runAll)
+# through maven-antrun-plugin. Upstream has no GitHub Actions CI.
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "tests/build.xml target to run instead of runAll (e.g. Core, SocketServer)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: build-and-test (linux, JDK 7)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Maven repository
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: m2-linux-jdk7-${{ hashFiles('pom.xml') }}
+          restore-keys: m2-linux-jdk7-
+
+      # JDK 7 + Maven 3 in the maven:3-jdk-7 image (the toolchain the previous
+      # 1.2.17 seal was built with); source/target 1.4 come from the pom.
+      - name: Build and test (mvn verify)
+        run: |
+          mkdir -p "$HOME/.m2/repository"
+          docker run --rm \
+            -v "$PWD":/w -v "$HOME/.m2":/root/.m2 -w /w \
+            -e MAVEN_OPTS="-Dhttps.protocols=TLSv1.2" \
+            maven:3-jdk-7 \
+            mvn -B clean verify -Dmaven.site.skip=true \
+              -Dtests.target=${{ inputs.test-filter || 'runAll' }} 2>&1 | tee mvn.log
+          exit ${PIPESTATUS[0]}
+
+      - name: Test summary
+        if: always()
+        run: |
+          awk '
+            /\[junit\] Running /      { suite=$NF; next }
+            /\[junit\] Tests run: /  && suite != "" {
+              line=$0; sub(/.*Tests run: /, "", line)
+              split(line, a, /, /)
+              r=a[1]; f=a[2]; e=a[3]; sub(/Failures: /, "", f); sub(/Errors: /, "", e)
+              printf "SUITE %-60s run=%s failures=%s errors=%s\n", suite, r, f, e
+              tr+=r; tf+=f; te+=e; n++; suite=""
+            }
+            END { printf "TOTAL: %d suites, tests run=%d, passed=%d, failures=%d, errors=%d\n", n, tr, tr-tf-te, tf, te }
+          ' mvn.log
+          echo "Not in upstream's runAll (tests/build.xml regression list), so not run on this leg:"
+          echo "  NTEventLogAppender - Windows-only JNI test (target has if=is-windows); run by the windows job"
+          echo "  DRFA, RFA, ERFA, Syslog, Socket - standalone targets upstream leaves out of runAll"
+          echo "Disabled in source: ErrorHandlerTestCase.test2 - order-dependent, only passed when test1 ran first and left output/temp"
+
+      - name: Upload jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: log4j-jar
+          path: target/log4j-1.2.17.jar
+          if-no-files-found: error
+
+  windows-nteventlog:
+    # NTEventLogAppenderTest needs the Windows event log and the JNI DLL the
+    # repo ships (NTEventLogAppender.amd64.dll), so it only runs on Windows.
+    name: NTEventLogAppender test (windows, JDK 7)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Zulu 7 and Maven 3.8.8 downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/zulu7.zip
+            ~/apache-maven-3.8.8
+          key: zulu7.56-maven-3.8.8-windows
+
+      # setup-java's zulu resolver no longer lists Java 7, so install the
+      # archived Zulu 7 build from Azul's CDN as a local JDK file.
+      - name: Download Zulu 7
+        run: |
+          if [ ! -f "$RUNNER_TEMP/zulu7.zip" ]; then
+            curl -fsSL -o "$RUNNER_TEMP/zulu7.zip" https://cdn.azul.com/zulu/bin/zulu7.56.0.11-ca-jdk7.0.352-win_x64.zip
+          fi
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: jdkfile
+          jdkFile: ${{ runner.temp }}/zulu7.zip
+          java-version: "7"
+          architecture: x64
+          cache: maven
+
+      - name: Install Maven 3.8.8 (last Maven line that runs on Java 7)
+        run: |
+          if [ ! -x "$HOME/apache-maven-3.8.8/bin/mvn" ]; then
+            curl -fsSL --retry 5 -o "$RUNNER_TEMP/maven.zip" https://repo1.maven.org/maven2/org/apache/maven/apache-maven/3.8.8/apache-maven-3.8.8-bin.zip
+            7z x -y -o"$HOME" "$RUNNER_TEMP/maven.zip" > /dev/null
+          fi
+          echo "$HOME/apache-maven-3.8.8/bin" >> "$GITHUB_PATH"
+          # NTEventLogAppender loads NTEventLogAppender.<os.arch>.dll from the PATH.
+          echo "$GITHUB_WORKSPACE" >> "$GITHUB_PATH"
+
+      - name: Run NTEventLogAppender test target
+        run: |
+          java -version
+          mvn -B -Dhttps.protocols=TLSv1.2 clean test -Dtests.target=NTEventLogAppender 2>&1 | tee mvn.log
+          exit ${PIPESTATUS[0]}
+
+      - name: Test summary
+        if: always()
+        run: grep -E '\[junit\] (Running|Tests run)' mvn.log
