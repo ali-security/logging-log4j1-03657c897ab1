@@ -16,6 +16,10 @@
  */
 
 package org.apache.log4j.nt;
+
+import java.io.File;
+import java.io.IOException;
+
 import junit.framework.TestCase;
 import org.apache.log4j.Logger;
 import org.apache.log4j.LogManager;
@@ -31,11 +35,30 @@ import org.apache.log4j.BasicConfigurator;
  */
 public class NTEventLogAppenderTest extends TestCase {
 
+  private String originalDllPath;
+
+  /**
+   *   Remove the DLL path system property before each test.
+   */
+  public void setUp() {
+    originalDllPath = System.getProperty(NTEventLogAppender.DLL_PATH_PROPERTY);
+    clearDllPathProperty();
+  }
+
   /**
    *   Clean up configuration after each test.
    */
   public void tearDown() {
+    if (originalDllPath != null) {
+      System.setProperty(NTEventLogAppender.DLL_PATH_PROPERTY, originalDllPath);
+    } else {
+      clearDllPathProperty();
+    }
     LogManager.shutdown();
+  }
+
+  private static void clearDllPathProperty() {
+    System.getProperties().remove(NTEventLogAppender.DLL_PATH_PROPERTY);
   }
 
   /**
@@ -51,5 +74,84 @@ public class NTEventLogAppenderTest extends TestCase {
     logger.error( "Message " + i++);
     logger.log(Level.FATAL, "Message " + i++);
     logger.debug("Message " + i++,  new Exception("Just testing."));
+  }
+
+  /**
+   * When the system property is not set, resolveConfiguredDllPath should return null.
+   */
+  public void testResolveConfiguredDllPath_notSet() {
+    clearDllPathProperty();
+    assertNull(NTEventLogAppender.resolveConfiguredDllPath());
+  }
+
+  /**
+   * When the system property is an empty string, resolveConfiguredDllPath should return null.
+   */
+  public void testResolveConfiguredDllPath_emptyString() {
+    System.setProperty(NTEventLogAppender.DLL_PATH_PROPERTY, "");
+    assertNull(NTEventLogAppender.resolveConfiguredDllPath());
+  }
+
+  /**
+   * When the system property is whitespace only, resolveConfiguredDllPath should return null.
+   */
+  public void testResolveConfiguredDllPath_whitespaceOnly() {
+    System.setProperty(NTEventLogAppender.DLL_PATH_PROPERTY, "   ");
+    assertNull(NTEventLogAppender.resolveConfiguredDllPath());
+  }
+
+  /**
+   * When the system property is a relative path, resolveConfiguredDllPath should return null.
+   */
+  public void testResolveConfiguredDllPath_relativePath() {
+    System.setProperty(NTEventLogAppender.DLL_PATH_PROPERTY, "relative/path/NTEventLogAppender.dll");
+    assertNull(NTEventLogAppender.resolveConfiguredDllPath());
+  }
+
+  /**
+   * A DLL planted in the current working directory and referenced by a
+   * relative name must not be accepted, since a relative path would be
+   * resolved against the working directory (DLL preloading).
+   */
+  public void testResolveConfiguredDllPath_relativePathToPlantedFile() throws IOException {
+    File workingDir = new File(System.getProperty("user.dir"));
+    File planted = File.createTempFile("NTEventLogAppender", ".dll", workingDir);
+    planted.deleteOnExit();
+    try {
+      assertTrue(planted.exists());
+      System.setProperty(NTEventLogAppender.DLL_PATH_PROPERTY, planted.getName());
+      assertNull(NTEventLogAppender.resolveConfiguredDllPath());
+    } finally {
+      planted.delete();
+    }
+  }
+
+  /**
+   * When the system property is an absolute path to a file that does not exist,
+   * resolveConfiguredDllPath should return null.
+   */
+  public void testResolveConfiguredDllPath_absoluteButMissing() {
+    String missingPath = new File(System.getProperty("java.io.tmpdir"), "no_such_NTEventLogAppender.dll")
+        .getAbsolutePath();
+    System.setProperty(NTEventLogAppender.DLL_PATH_PROPERTY, missingPath);
+    assertNull(NTEventLogAppender.resolveConfiguredDllPath());
+  }
+
+  /**
+   * When the system property is an absolute path to an existing file,
+   * resolveConfiguredDllPath should return that absolute path.
+   */
+  public void testResolveConfiguredDllPath_absoluteAndExists() throws IOException {
+    File tempFile = File.createTempFile("NTEventLogAppender", ".dll");
+    tempFile.deleteOnExit();
+    try {
+      String absolutePath = tempFile.getAbsolutePath();
+      System.setProperty(NTEventLogAppender.DLL_PATH_PROPERTY, absolutePath);
+      String result = NTEventLogAppender.resolveConfiguredDllPath();
+      assertNotNull(result);
+      assertEquals(absolutePath, result);
+    } finally {
+      tempFile.delete();
+    }
   }
 }
